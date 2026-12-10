@@ -177,50 +177,38 @@ export class GLTFWriter {
 			// Allocate interleaved buffer view.
 			const byteLength = vertexCount * byteStride;
 			const buffer = new ArrayBuffer(byteLength);
-			const view = new DataView(buffer);
+			const bytes = new Uint8Array(buffer);
 
-			// Write interleaved accessor data to the buffer view.
-			for (let i = 0; i < vertexCount; i++) {
-				let vertexByteOffset = 0;
-				for (const accessor of accessors) {
-					const elementSize = accessor.getElementSize();
-					const componentSize = accessor.getComponentSize();
-					const componentType = accessor.getComponentType();
-					const array = accessor.getArray()!;
-					for (let j = 0; j < elementSize; j++) {
-						const viewByteOffset = i * byteStride + vertexByteOffset + j * componentSize;
-						const value = array[i * elementSize + j];
-						switch (componentType) {
-							case Accessor.ComponentType.FLOAT:
-								view.setFloat32(viewByteOffset, value, true);
-								break;
-							case Accessor.ComponentType.BYTE:
-								view.setInt8(viewByteOffset, value);
-								break;
-							case Accessor.ComponentType.SHORT:
-								view.setInt16(viewByteOffset, value, true);
-								break;
-							case Accessor.ComponentType.UNSIGNED_BYTE:
-								view.setUint8(viewByteOffset, value);
-								break;
-							case Accessor.ComponentType.UNSIGNED_SHORT:
-								view.setUint16(viewByteOffset, value, true);
-								break;
-							case Accessor.ComponentType.UNSIGNED_INT:
-								view.setUint32(viewByteOffset, value, true);
-								break;
-							case Accessor.ComponentType.FLOAT16: // KHR_accessor_float16
-								view.setFloat16(viewByteOffset, value, true);
-								break;
-							case Accessor.ComponentType.FLOAT64: // KHR_accessor_float64
-								view.setFloat64(viewByteOffset, value, true);
-								break;
-							default:
-								throw new Error('Unexpected component type: ' + componentType);
-						}
+			// Write interleaved accessor data to the buffer view, one accessor at a time. Typed arrays
+			// are little-endian on all supported platforms, as concatAccessors() already assumes.
+			let vertexByteOffset = 0;
+			for (const accessor of accessors) {
+				const elementSize = accessor.getElementSize();
+				const componentSize = accessor.getComponentSize();
+				const array = accessor.getArray()!;
+
+				if (byteStride % componentSize === 0 && vertexByteOffset % componentSize === 0) {
+					// Aligned: write through a typed array of the accessor's own type.
+					const TypedArray = ComponentTypeToTypedArray[accessor.getComponentType()];
+					const target = new TypedArray(buffer);
+					const stride = byteStride / componentSize;
+					let dst = vertexByteOffset / componentSize;
+					let src = 0;
+					for (let i = 0; i < vertexCount; i++, dst += stride) {
+						for (let j = 0; j < elementSize; j++) target[dst + j] = array[src++];
 					}
-					vertexByteOffset += BufferUtils.padNumber(elementSize * componentSize);
+				} else {
+					// Unaligned (e.g. FLOAT64 at a 4-byte offset): copy each element's bytes.
+					const source = BufferUtils.toView(array);
+					const elementByteLength = elementSize * componentSize;
+					let dst = vertexByteOffset;
+					let src = 0;
+					for (let i = 0; i < vertexCount; i++, dst += byteStride) {
+						for (let j = 0; j < elementByteLength; j++) bytes[dst + j] = source[src++];
+					}
 				}
+
+				vertexByteOffset += BufferUtils.padNumber(elementSize * componentSize);
 			}
 
 			// Create buffer view definition.
@@ -233,7 +221,7 @@ export class GLTFWriter {
 			};
 			json.bufferViews!.push(bufferViewDef);
 
-			return { byteLength, buffers: [new Uint8Array(buffer)] };
+			return { byteLength, buffers: [bytes] };
 		}
 
 		/**

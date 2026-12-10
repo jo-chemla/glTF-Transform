@@ -1,6 +1,15 @@
 import { deepEqual, strictEqual } from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { Accessor, Document, type GLTF, Primitive, type Property, VertexLayout } from '@gltf-transform/core';
+import {
+	Accessor,
+	BufferUtils,
+	Document,
+	type GLTF,
+	Primitive,
+	type Property,
+	type TypedArray,
+	VertexLayout,
+} from '@gltf-transform/core';
 import { createPlatformIO } from '@gltf-transform/test-utils';
 
 describe('core::Mesh', () => {
@@ -298,5 +307,71 @@ describe('core::Mesh', () => {
 			],
 			'separate buffer byte length',
 		);
+	});
+
+	test('vertex layout bytes', async () => {
+		const document = new Document();
+		const buffer = document.createBuffer();
+		const arrays: [string, TypedArray, GLTF.AccessorType][] = [
+			['POSITION', new Float32Array([0, 1, 2, -3.5, 4.25, 5, 6, 7, 1e-7]), Accessor.Type.VEC3],
+			['COLOR_0', new Uint8Array([1, 2, 3, 4, 5, 6, 255, 254, 253]), Accessor.Type.VEC3],
+			['_INTENSITY', new Uint16Array([1, 65535, 300]), Accessor.Type.SCALAR],
+			['_CLASSIFICATION', new Uint8Array([2, 6, 9]), Accessor.Type.SCALAR],
+			['_SHORT', new Int16Array([-1, 2, -32768, 32767, 0, 5, 6, -7, 8]), Accessor.Type.VEC3],
+			['_BYTE', new Int8Array([-128, 127, 1, -1, 0, 3]), Accessor.Type.VEC2],
+			['_UINT', new Uint32Array([0, 4294967295, 123456]), Accessor.Type.SCALAR],
+			['_FLOAT', new Float32Array([0.5, -0.25, 3]), Accessor.Type.SCALAR],
+			['_DOUBLE', new Float64Array([Math.PI, -1e300, 2, 1, 0, -0]), Accessor.Type.VEC2], // Unaligned when interleaved.
+		];
+		const prim = document.createPrimitive();
+		const accessors = arrays.map(([semantic, array, type]) => {
+			const accessor = document.createAccessor().setArray(array).setType(type).setBuffer(buffer);
+			prim.setAttribute(semantic, accessor);
+			return accessor;
+		});
+		document.createMesh().addPrimitive(prim);
+
+		// Reference: component-by-component through a DataView, little-endian, each element padded to 4 bytes.
+		const interleave = (group: Accessor[]): Uint8Array => {
+			const elementByteLengths = group.map((a) =>
+				BufferUtils.padNumber(a.getElementSize() * a.getComponentSize()),
+			);
+			const byteStride = elementByteLengths.reduce((sum, n) => sum + n, 0);
+			const view = new DataView(new ArrayBuffer(byteStride * group[0].getCount()));
+			let vertexByteOffset = 0;
+			group.forEach((accessor, k) => {
+				const array = accessor.getArray()!;
+				const elementSize = accessor.getElementSize();
+				const componentSize = accessor.getComponentSize();
+				const setter = {
+					[Accessor.ComponentType.FLOAT]: view.setFloat32,
+					[Accessor.ComponentType.BYTE]: view.setInt8,
+					[Accessor.ComponentType.SHORT]: view.setInt16,
+					[Accessor.ComponentType.UNSIGNED_BYTE]: view.setUint8,
+					[Accessor.ComponentType.UNSIGNED_SHORT]: view.setUint16,
+					[Accessor.ComponentType.UNSIGNED_INT]: view.setUint32,
+					[Accessor.ComponentType.FLOAT64]: view.setFloat64,
+				}[accessor.getComponentType()]!;
+				for (let i = 0; i < accessor.getCount(); i++) {
+					for (let j = 0; j < elementSize; j++) {
+						const byteOffset = i * byteStride + vertexByteOffset + j * componentSize;
+						setter.call(view, byteOffset, array[i * elementSize + j], true);
+					}
+				}
+				vertexByteOffset += elementByteLengths[k];
+			});
+			return new Uint8Array(view.buffer);
+		};
+
+		const io = await createPlatformIO();
+
+		io.setVertexLayout(VertexLayout.INTERLEAVED);
+		const interleaved = await io.binaryToJSON(await io.writeBinary(document));
+		deepEqual(Object.values(interleaved.resources)[0], interleave(accessors), 'interleaved bytes');
+
+		io.setVertexLayout(VertexLayout.SEPARATE);
+		const separate = await io.binaryToJSON(await io.writeBinary(document));
+		const expected = BufferUtils.concat(accessors.map((accessor) => interleave([accessor])));
+		deepEqual(Object.values(separate.resources)[0], expected, 'separate bytes');
 	});
 });
