@@ -2,8 +2,8 @@ import { deepEqual, ok, strictEqual } from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, test } from 'node:test';
-import { type Accessor, Document, type GLTF, getBounds, Primitive } from '@gltf-transform/core';
-import { weld } from '@gltf-transform/functions';
+import { type Accessor, Document, type GLTF, getBounds, Primitive, type TypedArray } from '@gltf-transform/core';
+import { weld, weldPrimitive } from '@gltf-transform/functions';
 import { logger } from '@gltf-transform/test-utils';
 
 describe('functions::weld', () => {
@@ -253,6 +253,55 @@ describe('functions::weld', () => {
 		strictEqual(document.getRoot().listAccessors().length, 3, 'accessor count');
 	});
 
+	test('attribute layouts', async () => {
+		// Each mix is welded and checked against a byte-wise, first-come reference. Mixes whose
+		// elements are whole 4-byte words take the word path; the others take the byte path.
+		type Mix = [string, GLTF.AccessorType, new (n: number) => TypedArray, boolean][];
+		const f32 = Float32Array;
+		const mixes: Record<string, Mix> = {
+			'float VEC3 + VEC2': [
+				['POSITION', 'VEC3', f32, false],
+				['TEXCOORD_0', 'VEC2', f32, false],
+			],
+			'uint8 VEC4 normalized': [
+				['POSITION', 'VEC3', f32, false],
+				['COLOR_0', 'VEC4', Uint8Array, true],
+			],
+			'uint16 VEC2': [
+				['POSITION', 'VEC3', f32, false],
+				['TEXCOORD_0', 'VEC2', Uint16Array, true],
+			],
+			'uint8 VEC3 (byte path)': [
+				['POSITION', 'VEC3', f32, false],
+				['COLOR_0', 'VEC3', Uint8Array, true],
+			],
+		};
+
+		for (const [name, mix] of Object.entries(mixes)) {
+			for (const indexed of [false, true]) {
+				for (const morph of [false, true]) {
+					const label = `${name}, ${indexed ? 'indexed' : 'non-indexed'}${morph ? ', morph target' : ''}`;
+					const document = new Document().setLogger(logger);
+					const prim = createSoup(document, mix, 96, indexed, morph);
+					const expected = referenceWeld(prim);
+					weldPrimitive(prim);
+					checkWeld(prim, expected, label);
+				}
+			}
+		}
+
+		// Unaligned uint8 VEC4 (whole words, but at an odd byte offset): byte path.
+		const document = new Document().setLogger(logger);
+		const prim = createSoup(document, mixes['uint8 VEC4 normalized'], 96, false, false);
+		const color = prim.getAttribute('COLOR_0')!;
+		const unaligned = new Uint8Array(new ArrayBuffer(color.getArray()!.byteLength + 1), 1);
+		unaligned.set(color.getArray()!);
+		color.setArray(unaligned);
+		const expected = referenceWeld(prim);
+		weldPrimitive(prim);
+		checkWeld(prim, expected, 'unaligned uint8 VEC4');
+	});
+
 	test('no side effects', async () => {
 		const document = new Document().setLogger(logger);
 		const attributeA = document.createAccessor().setType('VEC3').setArray(new Float32Array(9));
@@ -265,6 +314,90 @@ describe('functions::weld', () => {
 });
 
 /* UTILITIES */
+
+/** Triangle soup over a few distinct vertices, so some vertices are duplicates and some differ in one attribute. */
+function createSoup(
+	document: Document,
+	mix: [string, GLTF.AccessorType, new (n: number) => TypedArray, boolean][],
+	count: number,
+	indexed: boolean,
+	morph: boolean,
+): Primitive {
+	let seed = 1;
+	const rand = (n: number) => (seed = (seed * 1664525 + 1013904223) >>> 0) % n;
+	const ids = Array.from({ length: count }, () => rand(16));
+	const prim = document.createPrimitive();
+	for (const [semantic, type, ArrayType, normalized] of mix) {
+		const attribute = document.createAccessor().setType(type).setNormalized(normalized);
+		const elementSize = attribute.getElementSize();
+		const array = new ArrayType(count * elementSize);
+		for (let i = 0; i < count; i++) {
+			const variant = semantic === 'POSITION' ? 0 : rand(4) === 0 ? 1 : 0; // Differs in this attribute only.
+			for (let j = 0; j < elementSize; j++) array[i * elementSize + j] = ids[i] * 3 + j + variant * 50;
+		}
+		prim.setAttribute(semantic, attribute.setArray(array));
+	}
+	if (indexed) {
+		const indices = new Uint32Array(count + 24).map(() => rand(count)); // Some vertices unused.
+		prim.setIndices(document.createAccessor().setArray(indices));
+	}
+	if (morph) {
+		const array = new Float32Array(count * 3);
+		for (let i = 0; i < count; i++) array.fill(rand(8) === 0 ? 1 : 0, i * 3, i * 3 + 3);
+		const target = document.createAccessor().setType('VEC3').setArray(array);
+		prim.addTarget(document.createPrimitiveTarget().setAttribute('POSITION', target));
+	}
+	document.createMesh().addPrimitive(prim);
+	return prim;
+}
+
+interface WeldResult {
+	indices: number[];
+	attributes: TypedArray[];
+}
+
+/** Byte-wise weld: vertices numbered in the order they are first seen. */
+function referenceWeld(prim: Primitive): WeldResult {
+	const accessors = [...prim.listAttributes(), ...prim.listTargets().flatMap((t) => t.listAttributes())];
+	const count = prim.getAttribute('POSITION')!.getCount();
+	const srcIndices = prim.getIndices()?.getArray() ?? Array.from({ length: count }, (_, i) => i);
+	const keyOf = (v: number) =>
+		accessors
+			.map((a) => {
+				const array = a.getArray()!;
+				const byteStride = a.getElementSize() * a.getComponentSize();
+				const u8 = new Uint8Array(array.buffer, array.byteOffset + v * byteStride, byteStride);
+				return Array.from(u8).join(',');
+			})
+			.join('|');
+	const seen = new Map<string, number>();
+	const firstSource: number[] = [];
+	const indices = Array.from(srcIndices, (v) => {
+		const key = keyOf(v);
+		if (!seen.has(key)) {
+			seen.set(key, firstSource.length);
+			firstSource.push(v);
+		}
+		return seen.get(key)!;
+	});
+	const attributes = accessors.map((a) => {
+		const array = a.getArray()!;
+		const elementSize = a.getElementSize();
+		const out = new (array.constructor as new (n: number) => TypedArray)(firstSource.length * elementSize);
+		firstSource.forEach((v, i) => out.set(array.subarray(v * elementSize, (v + 1) * elementSize), i * elementSize));
+		return out;
+	});
+	return { indices, attributes };
+}
+
+function checkWeld(prim: Primitive, expected: WeldResult, label: string): void {
+	const accessors = [...prim.listAttributes(), ...prim.listTargets().flatMap((t) => t.listAttributes())];
+	deepEqual(Array.from(prim.getIndices()!.getArray()!), expected.indices, `${label}: indices`);
+	ok(prim.getAttribute('POSITION')!.getCount() < expected.indices.length, `${label}: has duplicates`);
+	accessors.forEach((accessor, i) => {
+		deepEqual(accessor.getArray(), expected.attributes[i], `${label}: attribute ${i}`);
+	});
+}
 
 function createUniqueAttribute(document: Document, type: GLTF.AccessorType, count: number): Accessor {
 	const attribute = document.createAccessor().setType(type);
